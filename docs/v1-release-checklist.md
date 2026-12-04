@@ -19,7 +19,7 @@ The merged `1.0.0-rc.1` code already provides:
 
 All existing verification must be rerun after the remaining changes. Historical RC results are useful evidence but are not final V1 release evidence.
 
-The 2026-12-04 review found and remediated heartbeat registration, HTTP/2 handshake, stale browser socket/timer, and client dependency issues after the September RC.2 gate. See [current testing evidence](testing.md). Existing checked Stage 19 items record the historical run; they do not approve the modified candidate. Stable publication still requires CI for the final commit, owner testing, prerelease consumer feedback, and explicit publication approval. PR #3 includes the cumulative RC.2 candidate and review fixes.
+The 2026-12-04 review found and remediated heartbeat registration, HTTP/2 handshake, stale browser socket/timer, and client dependency issues after the September RC.2 gate. See [current testing evidence](testing.md). Existing checked Stage 19 items record the historical run; they do not approve the modified candidate. Stable publication still requires CI for the final commit, owner testing, prerelease consumer feedback, and explicit publication approval. The release PR includes the cumulative RC.2 candidate and review fixes.
 
 ## Branch workflow
 
