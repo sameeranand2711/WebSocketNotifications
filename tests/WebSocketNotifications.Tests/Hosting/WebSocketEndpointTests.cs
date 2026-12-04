@@ -8,6 +8,9 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -18,6 +21,43 @@ namespace WebSocketNotifications.Tests.Hosting;
 
 public sealed class WebSocketEndpointTests
 {
+    [Theory]
+    [InlineData(HttpProtocols.Http1, true)]
+    [InlineData(HttpProtocols.Http2, true)]
+    [InlineData(HttpProtocols.Http1, false)]
+    [InlineData(HttpProtocols.Http2, false)]
+    public async Task Endpoint_RealTransport_RequiresAuthenticationAndDeliversNotifications(
+        HttpProtocols protocol,
+        bool authenticated)
+    {
+        await using var server = await CreateServerAsync(protocol: protocol);
+        var address = server.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+        var uri = new UriBuilder(address) { Scheme = "ws", Path = "/ws/notifications" }.Uri;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler { UseProxy = false });
+        using var socket = new ClientWebSocket();
+        socket.Options.HttpVersion = protocol == HttpProtocols.Http2 ? HttpVersion.Version20 : HttpVersion.Version11;
+        socket.Options.HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        if (!authenticated)
+        {
+            var error = await Assert.ThrowsAsync<WebSocketException>(
+                () => socket.ConnectAsync(uri, invoker, cancellation.Token));
+            Assert.Contains("401", error.Message, StringComparison.Ordinal);
+            Assert.Equal(0, server.Services.GetRequiredService<ConnectionRegistry>().Count);
+            return;
+        }
+
+        socket.Options.SetRequestHeader("X-Test-User", "user-1");
+        await socket.ConnectAsync(uri, invoker, cancellation.Token);
+        await WaitUntilAsync(() => server.Services.GetRequiredService<ConnectionRegistry>().Count == 1);
+        await server.Services.GetRequiredService<WebSocketNotificationHub>()
+            .PublishAsync(CreateNotification("transport-message", userIds: ["user-1"]), cancellation.Token);
+        Assert.Equal("transport-message", await ReceiveMessageIdAsync(socket));
+        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", cancellation.Token);
+        await WaitUntilAsync(() => server.Services.GetRequiredService<ConnectionRegistry>().Count == 0);
+    }
+
     [Fact]
     public async Task Endpoint_WhenRequestIsAnonymous_ReturnsUnauthorized()
     {
@@ -267,10 +307,19 @@ public sealed class WebSocketEndpointTests
 
     private static async Task<WebApplication> CreateServerAsync(
         string endpointPath = "/ws/notifications",
-        bool resolveIdentity = true)
+        bool resolveIdentity = true,
+        HttpProtocols? protocol = null)
     {
         var builder = WebApplication.CreateBuilder();
-        builder.WebHost.UseTestServer();
+        if (protocol is { } transport)
+        {
+            builder.WebHost.ConfigureKestrel(options =>
+                options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.Protocols = transport));
+        }
+        else
+        {
+            builder.WebHost.UseTestServer();
+        }
         builder.Services.AddRouting();
         builder.Services.AddAuthentication("Test")
             .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>("Test", _ => { });

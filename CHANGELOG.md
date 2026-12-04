@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Register heartbeat probes before queueing pings so immediate matching pongs are acknowledged; clear probes for rejected pings.
+- Accept authorized HTTP/2 WebSocket CONNECT handshakes alongside HTTP/1.1 GET upgrades.
+- Ignore obsolete browser socket events and invalidate canceled reconnect timers to prevent duplicate connections.
+
+### Changed
+
+- Upgrade the sample to Next.js 16.5.0 and refresh locked dependencies to remediate the December audit findings.
+- Add deterministic heartbeat regressions, real authenticated and anonymous Kestrel transport tests, and stale-socket/timer regressions.
+- Separate historical RC.2 scores from current validation and outstanding publication requirements.
+
 ## [1.0.0-rc.2] - 2026-09-15
 
 ### Changed

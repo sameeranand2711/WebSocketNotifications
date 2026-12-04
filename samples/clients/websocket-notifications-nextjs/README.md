@@ -10,6 +10,7 @@ This Next.js 16 sample demonstrates the V1 browser protocol with a reusable clie
 - Heartbeat ping/pong handling
 - Bounded exponential reconnect delay with jitter
 - A single reconnect loop
+- Obsolete socket events and canceled reconnect callbacks cannot replace the current connection
 - Automatic resubscription after reconnect
 - Application-specific client messages
 - Defensive server-message parsing

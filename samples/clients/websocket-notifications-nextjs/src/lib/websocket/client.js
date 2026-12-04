@@ -51,24 +51,32 @@ export class WebSocketNotificationClient {
     /** @type {unknown | null} */
     this.reconnectHandle = null;
     this.reconnectAttempt = 0;
+    this.reconnectGeneration = 0;
     this.shouldReconnect = false;
   }
 
   connect() {
     this.shouldReconnect = true;
-    if (this.socket && (this.socket.readyState === 0 || this.socket.readyState === OPEN)) return;
+    this.cancelReconnect();
     this.openSocket();
   }
 
   disconnect() {
     this.shouldReconnect = false;
+    this.cancelReconnect();
+    const socket = this.socket;
+    this.socket = null;
+    socket?.close(1000, "Client disconnect");
+    this.onState("disconnected");
+  }
+
+  cancelReconnect() {
+    // Also invalidate callbacks already queued by the scheduler before cancellation.
+    this.reconnectGeneration++;
     if (this.reconnectHandle !== null) {
       this.cancelSchedule(this.reconnectHandle);
       this.reconnectHandle = null;
     }
-    this.socket?.close(1000, "Client disconnect");
-    this.socket = null;
-    this.onState("disconnected");
   }
 
   /** @param {string} subscription */
@@ -98,10 +106,13 @@ export class WebSocketNotificationClient {
   }
 
   openSocket() {
+    if (!this.shouldReconnect ||
+        (this.socket && (this.socket.readyState === 0 || this.socket.readyState === OPEN))) return;
     this.onState(this.reconnectAttempt === 0 ? "connecting" : "reconnecting");
     const socket = this.createSocket(this.url);
     this.socket = socket;
     socket.onopen = () => {
+      if (this.socket !== socket) return;
       this.reconnectAttempt = 0;
       this.reconnectHandle = null;
       this.onState("connected");
@@ -110,10 +121,15 @@ export class WebSocketNotificationClient {
         this.send({ type: "subscribe", requestId: crypto.randomUUID(), subscriptions: [subscription] });
       }
     };
-    socket.onmessage = (event) => this.handleMessage(String(event.data));
-    socket.onerror = () => this.onError(new Error("WebSocket transport error."));
+    socket.onmessage = (event) => {
+      if (this.socket === socket) this.handleMessage(String(event.data));
+    };
+    socket.onerror = () => {
+      if (this.socket === socket) this.onError(new Error("WebSocket transport error."));
+    };
     socket.onclose = () => {
-      if (this.socket === socket) this.socket = null;
+      if (this.socket !== socket) return;
+      this.socket = null;
       if (this.shouldReconnect) this.scheduleReconnect();
       else this.onState("disconnected");
     };
@@ -127,8 +143,10 @@ export class WebSocketNotificationClient {
     );
     // Jitter spreads reconnect attempts when many clients lose the same server at once.
     const delay = exponential * (0.5 + this.random() * 0.5);
+    const generation = ++this.reconnectGeneration;
     this.onState("reconnecting");
     this.reconnectHandle = this.schedule(() => {
+      if (generation !== this.reconnectGeneration) return;
       this.reconnectHandle = null;
       if (this.shouldReconnect) this.openSocket();
     }, delay);

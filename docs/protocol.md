@@ -4,7 +4,7 @@ V1 is a JSON text protocol. Property names and command values are case-sensitive
 
 ## Connect
 
-Connect with an HTTP WebSocket upgrade to the configured endpoint (default `/ws/notifications`). The endpoint requires ASP.NET Core authorization. Authentication credentials are application-defined, normally an existing secure cookie or another browser-compatible mechanism. The local sample alone uses `?userId=...` as a demonstration authentication scheme.
+Connect to the configured endpoint (default `/ws/notifications`) using an HTTP/1.1 GET upgrade or an HTTP/2 extended CONNECT handshake. Both require ASP.NET Core authorization. Authentication credentials are application-defined, normally an existing secure cookie or another browser-compatible mechanism. The local sample alone uses `?userId=...` as a demonstration authentication scheme.
 
 The application-provided `IWebSocketUserResolver` must return a nonblank user ID. Failure to resolve identity returns HTTP 401 before upgrade. A normal HTTP request without a WebSocket upgrade returns HTTP 400.
 
@@ -92,6 +92,8 @@ The client must respond with the same nonce before `HeartbeatTimeout`:
 ```
 
 A missing matching pong disconnects the connection. A pong without a string nonce receives `invalid_message`. A nonmatching nonce does not acknowledge the active probe.
+
+The probe is registered before its ping is made available to the sender, so an immediate matching pong acknowledges it. A ping rejected by the outgoing buffer leaves no pending probe. The timeout includes time spent waiting in the outgoing queue; it is not a measurement of network round-trip time alone.
 
 ## Application-specific inbound messages
 

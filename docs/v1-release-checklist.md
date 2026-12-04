@@ -19,6 +19,8 @@ The merged `1.0.0-rc.1` code already provides:
 
 All existing verification must be rerun after the remaining changes. Historical RC results are useful evidence but are not final V1 release evidence.
 
+The 2026-12-04 review found and remediated heartbeat registration, HTTP/2 handshake, stale browser socket/timer, and client dependency issues after the September RC.2 gate. See [current testing evidence](testing.md). Existing checked Stage 19 items record the historical run; they do not approve the modified candidate. Stable publication still requires CI for the final commit, owner testing, prerelease consumer feedback, and explicit publication approval. PR #3 includes the cumulative RC.2 candidate and review fixes.
+
 ## Branch workflow
 
 Agents 12 through 19 accumulate sequentially on `release/v1.0.0-rc.2`. Each stage is developed on a new branch created from the latest cumulative commit, must reach PASS, and is then merged into the cumulative branch. Completed stage branches may be deleted after their merge is verified.

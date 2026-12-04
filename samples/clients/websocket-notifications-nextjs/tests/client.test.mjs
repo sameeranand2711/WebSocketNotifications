@@ -91,3 +91,64 @@ test("ping receives matching pong and notification is surfaced", () => {
   assert.deepEqual(JSON.parse(socket.sent[0]), { type: "pong", nonce: "n1" });
   assert.equal(notifications[0].messageId, "m1");
 });
+
+test("events from a disconnected socket cannot affect its replacement", () => {
+  const { client, sockets, scheduled } = harness();
+  const notifications = [];
+  const errors = [];
+  const states = [];
+  client.onNotification = (message) => notifications.push(message);
+  client.onError = (error) => errors.push(error);
+  client.onState = (state) => states.push(state);
+  client.connect();
+  const obsolete = sockets[0];
+  client.disconnect();
+  client.connect();
+  sockets[1].open();
+  states.length = 0;
+
+  obsolete.open();
+  obsolete.message('{"type":"notification","messageId":"stale"}');
+  obsolete.message('{"type":"ping","nonce":"stale"}');
+  obsolete.onerror();
+  obsolete.failClose();
+
+  assert.equal(scheduled.length, 0);
+  assert.equal(sockets.length, 2);
+  assert.equal(client.socket, sockets[1]);
+  assert.deepEqual(sockets[1].sent, []);
+  assert.deepEqual(notifications, []);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(states, []);
+});
+
+test("manual connect cancels a pending reconnect and stale callbacks do nothing", () => {
+  const { client, sockets, scheduled } = harness();
+  client.connect();
+  sockets[0].failClose();
+  const staleCallback = scheduled[0];
+
+  client.connect();
+  assert.equal(scheduled.length, 0);
+  staleCallback();
+
+  assert.equal(sockets.length, 2);
+  assert.equal(client.socket, sockets[1]);
+});
+
+test("an obsolete reconnect callback cannot clear a newer reconnect", () => {
+  const { client, sockets, scheduled } = harness();
+  client.connect();
+  sockets[0].failClose();
+  const staleCallback = scheduled[0];
+  client.disconnect();
+  client.connect();
+  sockets[1].failClose();
+  const currentHandle = client.reconnectHandle;
+
+  staleCallback();
+
+  assert.equal(sockets.length, 2);
+  assert.equal(client.reconnectHandle, currentHandle);
+  assert.equal(scheduled.length, 1);
+});

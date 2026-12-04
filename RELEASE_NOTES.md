@@ -1,6 +1,12 @@
 # WebSocket Notifications V1 release notes
 
-## 1.0.0-rc.2 candidate
+## Unreleased review fixes — 2026-12-04
+
+The working candidate fixes the heartbeat registration race, enables authorized HTTP/2 WebSocket handshakes, and prevents obsolete browser sockets and reconnect timers from creating duplicate connections. The Next.js sample is updated to 16.5.0 with refreshed locked dependencies. Public .NET APIs and notification wire frames are unchanged.
+
+The September RC.2 score and validation results below describe the historical artifact. They do not approve these changes or establish current dependency safety. Fresh results are recorded in [testing](docs/testing.md). Stable release remains pending prerelease consumer feedback, owner testing, CI on the final commit, and publication approval. No stable package is published by this remediation.
+
+## Historical 1.0.0-rc.2 candidate
 
 The RC.2 candidate targets .NET 10 only. The core package, .NET samples, and automated .NET tests use `net10.0`; development and deployment environments should install the current .NET 10 servicing update. This replaces RC.1's .NET 8 target for stable V1.
 

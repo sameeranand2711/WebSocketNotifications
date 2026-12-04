@@ -1,6 +1,13 @@
 # V1 security and reliability review
 
-Stage 17 reviewed the cumulative multi-server, subscription-limit, runtime, and package changes against the V1 threat and lifecycle boundaries. No Critical or High defect remains in the reviewed routing, delivery, authentication, authorization, concurrency, lifecycle, or resource-safety paths.
+Stage 17 reviewed the cumulative multi-server, subscription-limit, runtime, and package changes against the V1 threat and lifecycle boundaries. Its conclusion was limited to that September snapshot. The December review subsequently reproduced a heartbeat race and HTTP/2 handshake rejection and found new client dependency advisories; the Stage 17 assessment is not a current release approval.
+
+## December review remediation
+
+- Heartbeat registration now precedes enqueue, preserving immediate matching pongs. Rejected pings clear their probe. Deterministic tests exercise both cases.
+- The endpoint accepts GET and CONNECT with the same authorization requirement. Real Kestrel tests exercise authenticated delivery, anonymous rejection, and cleanup over HTTP/1.1 and HTTP/2.
+- The browser client ignores obsolete socket events and invalidates canceled reconnect timers, with regression coverage for replacement connections and newer pending timers.
+- The client dependency graph is refreshed rather than suppressing audit findings. Current audit and validation results are recorded in [testing](testing.md).
 
 ## Findings and evidence
 

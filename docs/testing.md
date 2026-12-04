@@ -11,11 +11,11 @@ The xUnit project mirrors the production responsibilities:
 - `Connections`: lifecycle, multiple connections per user, subscription cleanup, bounded policies, sender/receiver ownership, failure, fragmentation, size limits, concurrency, and heartbeat
 - `Delivery`: route union/deduplication, expiry, serialization, buffer isolation, ordering, and programmatic hub behavior
 - `Protocol`: opaque-key authorization, batch subscribe/unsubscribe, duplicate handling, atomic denial, heartbeat pong, malformed input, and application messages
-- `Hosting`: DI registration, optional source behavior, authentication/identity boundaries, and real TestServer WebSockets
+- `Hosting`: DI registration, optional source behavior, authentication/identity boundaries, TestServer WebSockets, and authenticated/anonymous HTTP/1.1 and HTTP/2 WebSocket connections over real Kestrel
 - `Diagnostics`: active-state gauges and routing, buffering, size, subscription-command, and WebSocket-send counters
 - `Samples`: Kafka adapter handoff/failure propagation and producer API routing, validation, key, and receipt behavior
 
-The Next.js tests cover protocol parsing, reconnect-loop deduplication, resubscription, unsubscribe behavior, intentional disconnect, heartbeat pong, and notification dispatch.
+The Next.js tests cover protocol parsing, reconnect-loop deduplication, resubscription, unsubscribe behavior, intentional disconnect, heartbeat pong, notification dispatch, stale socket events, and canceled timer callbacks. Heartbeat tests also force the immediate-pong interleaving during enqueue and verify that rejected pings leave no pending probe.
 
 ## Commands
 
@@ -106,7 +106,25 @@ dotnet run --project benchmarks/WebSocketNotifications.Performance --configurati
 
 This is a repeatable routing and resource-pressure harness, not a network-capacity benchmark. The real Kafka and WebSocket boundary remains covered by `scripts/run-multi-host-e2e.ps1`. See [performance and soak validation](performance-soak.md) for the exact tested topology, results, interpretation, and limits.
 
-## Current release evidence
+## Current review remediation evidence (2026-12-04)
+
+These results apply to the local, unreleased remediation of RC.2, not the historical September artifact:
+
+- Locked .NET restore and dependency audit: PASS.
+- Release solution build: PASS, zero warnings and errors.
+- Full .NET suite: 147 passed, zero failures or skips.
+- Targeted heartbeat and real HTTP/1.1/HTTP/2 authentication/delivery cases: 11 passed. The immediate-pong and HTTP/2 cases failed against the original implementation before the fixes.
+- Browser client suite: 9 passed, including three new stale-socket/timer regressions that failed before the fixes.
+- Refreshed client lockfile audit: zero vulnerabilities, without overrides, suppressions, or lowered thresholds. Next.js is 16.5.0, sharp is 0.35.6, and source-map-js is 1.3.0.
+- NuGet package and symbols inspection: PASS.
+- Clean external ASP.NET Core consumer using only the packed package: PASS.
+- Real multi-host Kafka E2E: PASS, run `8bf3046803ca43009da2006352cdbbf8`, including the shared-group negative control, independent fan-out, host continuity, broker recovery, and no-replay restart. Temporary broker and processes were cleaned up.
+- Clean client install from the refreshed lockfile: PASS; installed dependency audit reports zero vulnerabilities.
+- Strict TypeScript checking and optimized Next.js 16.5.0 production build: PASS.
+
+Stable publication is not approved by these local results. CI must run on the final commit; owner testing, prerelease consumer feedback, and publication approval remain pending. No new multi-hour soak on target production hardware or real-network capacity result is claimed. The documented routing envelope and deployment-specific load-test recommendation still apply. The historical quality score is not recalculated or treated as a release gate.
+
+## Historical RC.2 release evidence (2026-09-15)
 
 - Candidate: `WebSocketNotifications` `1.0.0-rc.2`, validated 2026-09-15
 - 141 .NET tests passing on .NET 10 with no skips
