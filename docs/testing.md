@@ -48,7 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/inspect-package.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-package-smoke-test.ps1
 ```
 
-The inspection requires one `.nupkg` and one `.snupkg`, the `net10.0` library and XML documentation, MIT/project/repository metadata, the GitHub Source Link mapping, and no package dependencies. The smoke runner copies a standalone project outside the repository, restores `WebSocketNotifications` only from the local package directory, and proves custom authentication, user resolution, DI registration, endpoint mapping, and direct-user WebSocket delivery without a project reference.
+The inspection requires one `.nupkg` and one `.snupkg`, the `net10.0` library and XML documentation, MIT/project/repository metadata, the GitHub Source Link mapping, and no package dependencies. The smoke runner copies a standalone project outside the repository, restores `WebSocketNotifications` only from the local package directory, and proves custom authentication, user resolution, DI registration, endpoint mapping, and direct-user WebSocket delivery without a project reference. Before publishing, it subscribes and verifies the matching acknowledgement so a completed transport handshake cannot race connection registration.
 
 ## Continuous integration
 

@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.WebSockets;
 using System.Security.Claims;
-using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication;
@@ -61,6 +60,23 @@ try
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
     await socket.ConnectAsync(webSocketAddress, timeout.Token);
 
+    // A completed handshake does not imply that the server registered the socket.
+    // The protocol response proves that registration and the receive/send loops are ready.
+    await socket.SendAsync(
+        """{"type":"subscribe","requestId":"package-smoke-ready","subscriptions":["package-smoke-ready"]}"""u8.ToArray(),
+        WebSocketMessageType.Text,
+        endOfMessage: true,
+        timeout.Token);
+    using (var ready = await ReceiveFrameAsync(socket, timeout.Token))
+    {
+        if (ready.RootElement.GetProperty("type").GetString() != "subscribed"
+            || ready.RootElement.GetProperty("requestId").GetString() != "package-smoke-ready")
+        {
+            throw new InvalidOperationException(
+                $"The package smoke test received an unexpected readiness response: {ready.RootElement.GetRawText()}");
+        }
+    }
+
     using var payload = JsonDocument.Parse("""{"source":"packed-package"}""");
     var notification = new NotificationEnvelope(
         messageId,
@@ -71,20 +87,13 @@ try
         .GetRequiredService<WebSocketNotificationHub>()
         .PublishAsync(notification, timeout.Token);
 
-    var buffer = new byte[4096];
-    var result = await socket.ReceiveAsync(buffer, timeout.Token);
-    if (result.MessageType != WebSocketMessageType.Text || !result.EndOfMessage)
-    {
-        throw new InvalidOperationException("The package smoke test did not receive one complete text frame.");
-    }
-
-    using var frame = JsonDocument.Parse(Encoding.UTF8.GetString(buffer, 0, result.Count));
+    using var frame = await ReceiveFrameAsync(socket, timeout.Token);
     var root = frame.RootElement;
     if (root.GetProperty("type").GetString() != "notification"
         || root.GetProperty("messageId").GetString() != messageId)
     {
         throw new InvalidOperationException(
-            $"The package smoke test received an unexpected frame: {Encoding.UTF8.GetString(buffer, 0, result.Count)}");
+            $"The package smoke test received an unexpected frame: {root.GetRawText()}");
     }
 
     await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "complete", timeout.Token);
@@ -93,6 +102,18 @@ try
 finally
 {
     await app.StopAsync();
+}
+
+static async Task<JsonDocument> ReceiveFrameAsync(WebSocket socket, CancellationToken cancellationToken)
+{
+    var buffer = new byte[4096];
+    var result = await socket.ReceiveAsync(buffer, cancellationToken);
+    if (result.MessageType != WebSocketMessageType.Text || !result.EndOfMessage)
+    {
+        throw new InvalidOperationException("The package smoke test did not receive one complete text frame.");
+    }
+
+    return JsonDocument.Parse(buffer.AsMemory(0, result.Count));
 }
 
 internal sealed class HeaderAuthenticationHandler(
