@@ -1,4 +1,6 @@
 using WebSocketNotifications.Contracts;
+using WebSocketNotifications.Configuration;
+using WebSocketNotifications.Diagnostics;
 
 namespace WebSocketNotifications.Connections;
 
@@ -15,6 +17,31 @@ internal sealed class ConnectionRegistry
     private readonly Dictionary<string, HashSet<string>> subscriptionsByConnection =
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> connectionsBySubscription = new(StringComparer.Ordinal);
+    private readonly WebSocketNotificationMetrics metrics;
+    private readonly int maxSubscriptionsPerConnection;
+    private readonly int maxSubscriptionKeyLength;
+
+    internal int MaxSubscriptionKeyLength => maxSubscriptionKeyLength;
+
+    public ConnectionRegistry(
+        int maxSubscriptionsPerConnection = WebSocketNotificationOptions.DefaultMaxSubscriptionsPerConnection,
+        int maxSubscriptionKeyLength = WebSocketNotificationOptions.DefaultMaxSubscriptionKeyLength)
+        : this(WebSocketNotificationMetrics.Disabled, maxSubscriptionsPerConnection, maxSubscriptionKeyLength)
+    {
+    }
+
+    internal ConnectionRegistry(
+        WebSocketNotificationMetrics metrics,
+        int maxSubscriptionsPerConnection,
+        int maxSubscriptionKeyLength)
+    {
+        ArgumentNullException.ThrowIfNull(metrics);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxSubscriptionsPerConnection, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(maxSubscriptionKeyLength, 1);
+        this.metrics = metrics;
+        this.maxSubscriptionsPerConnection = maxSubscriptionsPerConnection;
+        this.maxSubscriptionKeyLength = maxSubscriptionKeyLength;
+    }
 
     public int Count
     {
@@ -57,6 +84,7 @@ internal sealed class ConnectionRegistry
             }
 
             userConnections.Add(connectionId);
+            metrics.ConnectionOpened();
         }
     }
 
@@ -64,6 +92,7 @@ internal sealed class ConnectionRegistry
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
 
+        int removedSubscriptionCount;
         lock (gate)
         {
             if (!connections.Remove(connectionId, out var connection))
@@ -78,15 +107,18 @@ internal sealed class ConnectionRegistry
                 connectionsByUser.Remove(connection.UserId);
             }
 
-            foreach (var subscription in subscriptionsByConnection[connectionId])
+            var subscriptions = subscriptionsByConnection[connectionId];
+            removedSubscriptionCount = subscriptions.Count;
+            foreach (var subscription in subscriptions)
             {
                 RemoveFromSubscriptionIndex(connectionId, subscription);
             }
 
             subscriptionsByConnection.Remove(connectionId);
-
-            return true;
+            metrics.ConnectionClosed();
+            metrics.SubscriptionsRemoved(removedSubscriptionCount);
         }
+        return true;
     }
 
     public bool Disconnect(string connectionId)
@@ -140,22 +172,72 @@ internal sealed class ConnectionRegistry
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
         ArgumentException.ThrowIfNullOrWhiteSpace(subscription);
 
+        return AddSubscriptions(connectionId, [subscription]) switch
+        {
+            SubscriptionAddResult.Added => true,
+            SubscriptionAddResult.Unchanged => false,
+            SubscriptionAddResult.KeyTooLong => throw new ArgumentException(
+                $"Subscription exceeds MaxSubscriptionKeyLength ({maxSubscriptionKeyLength}).",
+                nameof(subscription)),
+            SubscriptionAddResult.LimitExceeded => throw new InvalidOperationException(
+                $"Connection has reached MaxSubscriptionsPerConnection ({maxSubscriptionsPerConnection})."),
+            _ => throw new InvalidOperationException("Unsupported subscription result."),
+        };
+    }
+
+    internal SubscriptionAddResult AddSubscriptions(
+        string connectionId,
+        IReadOnlyList<string> subscriptions)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
+        ArgumentNullException.ThrowIfNull(subscriptions);
+
+        var addedCount = 0;
         lock (gate)
         {
-            if (!GetSubscriptionsCore(connectionId).Add(subscription))
+            var current = GetSubscriptionsCore(connectionId);
+            var additions = new List<string>(subscriptions.Count);
+            var unique = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var subscription in subscriptions)
             {
-                return false;
+                ArgumentException.ThrowIfNullOrWhiteSpace(subscription);
+                if (subscription.Length > maxSubscriptionKeyLength)
+                {
+                    return SubscriptionAddResult.KeyTooLong;
+                }
+
+                if (!current.Contains(subscription) && unique.Add(subscription))
+                {
+                    additions.Add(subscription);
+                }
             }
 
-            if (!connectionsBySubscription.TryGetValue(subscription, out var subscribedConnections))
+            if (additions.Count == 0)
             {
-                subscribedConnections = new HashSet<string>(StringComparer.Ordinal);
-                connectionsBySubscription.Add(subscription, subscribedConnections);
+                return SubscriptionAddResult.Unchanged;
             }
 
-            subscribedConnections.Add(connectionId);
-            return true;
+            if (additions.Count > maxSubscriptionsPerConnection - current.Count)
+            {
+                return SubscriptionAddResult.LimitExceeded;
+            }
+
+            foreach (var subscription in additions)
+            {
+                current.Add(subscription);
+                if (!connectionsBySubscription.TryGetValue(subscription, out var subscribedConnections))
+                {
+                    subscribedConnections = new HashSet<string>(StringComparer.Ordinal);
+                    connectionsBySubscription.Add(subscription, subscribedConnections);
+                }
+
+                subscribedConnections.Add(connectionId);
+            }
+
+            addedCount = additions.Count;
+            metrics.SubscriptionsAdded(addedCount);
         }
+        return SubscriptionAddResult.Added;
     }
 
     public bool RemoveSubscription(string connectionId, string subscription)
@@ -171,8 +253,9 @@ internal sealed class ConnectionRegistry
             }
 
             RemoveFromSubscriptionIndex(connectionId, subscription);
-            return true;
+            metrics.SubscriptionsRemoved(1);
         }
+        return true;
     }
 
     public IReadOnlyList<string> GetSubscriptions(string connectionId)
@@ -231,4 +314,12 @@ internal sealed class ConnectionRegistry
     }
 
     private sealed record ConnectionEntry(string UserId, ConnectionBuffer? Buffer, Action? RequestStop);
+}
+
+internal enum SubscriptionAddResult
+{
+    Unchanged,
+    Added,
+    LimitExceeded,
+    KeyTooLong,
 }

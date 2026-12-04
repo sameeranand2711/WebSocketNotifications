@@ -4,5 +4,4 @@
 **/.next/
 .e2e/
 artifacts/packages/
-
-Agents
+artifacts/performance/

@@ -31,7 +31,8 @@ public static class WebSocketNotificationEndpointRouteBuilderExtensions
             .GetRequiredService<IOptions<WebSocketNotificationOptions>>()
             .Value;
 
-        return endpoints.MapGet(options.EndpointPath, HandleAsync).RequireAuthorization();
+        // HTTP/1.1 upgrades use GET; HTTP/2 WebSockets use extended CONNECT.
+        return endpoints.MapMethods(options.EndpointPath, ["GET", "CONNECT"], HandleAsync).RequireAuthorization();
     }
 
     private static async Task HandleAsync(HttpContext context)

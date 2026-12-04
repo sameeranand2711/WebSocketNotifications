@@ -1,6 +1,6 @@
 # WebSocket Notifications
 
-WebSocket Notifications is a provider-neutral .NET 8 library for routing JSON notifications from an application-owned message source to authenticated ASP.NET Core WebSocket clients. V1 uses one server instance with in-memory connection and subscription state.
+WebSocket Notifications is a provider-neutral .NET library for routing JSON notifications from an application-owned message source to authenticated ASP.NET Core WebSocket clients. Stable V1 uses source-level fan-out across WebSocket servers while keeping connection and subscription state local to each process.
 
 ## V1 capabilities
 
@@ -10,51 +10,49 @@ WebSocket Notifications is a provider-neutral .NET 8 library for routing JSON no
 - Opaque application-defined subscription keys
 - Programmatic subscription management through `WebSocketNotificationHub`
 - Provider-neutral `INotificationMessageSource` boundary
+- Multi-server source-level fan-out: every active server independently receives each cluster-wide notification and performs local routing
 - Bounded per-connection buffers with disconnect, drop-oldest, and drop-current policies
 - One send loop and one receive loop per connection
 - Application-level heartbeat, optional WebSocket compression, and message-size limits
+- Low-cardinality .NET metrics for routing, buffering, subscriptions, and WebSocket sends
 - JSON application payloads and application-specific inbound messages
 - UTC notification expiry and per-connection ordering
 - KafkaHighThroughput host and multi-endpoint producer Web API samples
 - Reconnecting Next.js client with automatic resubscription
 
-V1 intentionally does not provide distributed connection state, replay, durable offline delivery, built-in acknowledgements, WebSocket retries, exactly-once delivery, binary messages, tenant scopes, subscription TTLs, or multi-region routing. See [V1 limitations](docs/limitations.md).
+V1 intentionally does not provide distributed presence or targeted server resolution, replay, durable offline delivery, built-in acknowledgements, WebSocket retries, exactly-once delivery, binary messages, tenant scopes, subscription TTLs, or multi-region routing. See [V1 limitations](docs/limitations.md).
+
+Operational metric names and their delivery-boundary semantics are documented in [Metrics and operational signals](docs/metrics.md).
+The focused V1 findings are recorded in the [Security and reliability review](docs/security-reliability-review.md).
+The measured fan-out envelope and reproducible load command are recorded in [Performance and soak validation](docs/performance-soak.md).
 
 ## Architecture
 
 ```text
-Application message source (Kafka sample, RabbitMQ adapter, etc.)
-                         |
-                         v
-                 NotificationEnvelope
-                         |
-                         v
-             in-memory recipient routing
-                         |
-                         v
-           bounded per-connection buffer
-                         |
-                         v
-            one WebSocket send loop/client
+Shared application message source
+        |
+        +-- WebSocket server A -> local routing -> local clients
+        +-- WebSocket server B -> local routing -> local clients
+        +-- WebSocket server C -> local routing -> local clients
 ```
 
-The core package contains no Kafka, RabbitMQ, Redis, or other broker dependency. Provider-specific deserialization, acknowledgement, retry, and commit behavior remains in the consuming application. See [architecture](docs/architecture.md) and [message sources](docs/message-source.md).
+Each active server must have an independent source subscription. For Kafka, simultaneously active servers must use independent consumer groups; members of one shared group load-balance records and do not provide fan-out. The hosted sample generates `{application}.{environment}.{instance-id}`, uses a new process identity when `InstanceId` is omitted, starts unseen groups at the live end, and exposes assignment-aware readiness at `/health/ready`. The core package contains no Kafka, RabbitMQ, Redis, or other broker dependency. Provider-specific fan-out, deserialization, acknowledgement, retry, and commit behavior remains in the consuming application. See [architecture](docs/architecture.md) and [message sources](docs/message-source.md).
 
 ## Requirements
 
-- .NET 8 SDK or a newer SDK capable of targeting .NET 8
+- .NET 10 SDK with the current servicing update
 - Node.js 20.9 or newer for the Next.js sample
 - Docker Desktop for the Kafka sample and live E2E test
 
-The repository pins SDK `10.0.101` for repeatable local builds. The library itself targets `net8.0`.
+The repository selects the .NET 10 SDK through `global.json`, and the library and .NET samples target `net10.0`. V1 supports .NET 10 only. Install the latest .NET 10 servicing update in development and production environments.
 
 ## Installation
 
 After packing locally:
 
 ```powershell
-dotnet pack src/WebSocketNotifications/WebSocketNotifications.csproj -c Release -o artifacts/packages
-dotnet add <your-project> package WebSocketNotifications --version 1.0.0-rc.1 --source artifacts/packages
+dotnet pack src/WebSocketNotifications/WebSocketNotifications.csproj -c Release -o artifacts/packages/current
+dotnet add <your-project> package WebSocketNotifications --version 1.0.0-rc.2 --source artifacts/packages/current
 ```
 
 During repository development, use a project reference:
@@ -93,6 +91,8 @@ builder.Services.AddWebSocketNotifications(options =>
 {
     options.EndpointPath = "/ws/notifications";
     options.OutgoingBufferCapacity = 256;
+    options.MaxSubscriptionsPerConnection = 128;
+    options.MaxSubscriptionKeyLength = 256;
     options.SlowClientPolicy = SlowClientPolicy.Disconnect;
 });
 ```
@@ -155,7 +155,7 @@ builder.Services.AddSingleton<INotificationMessageSource, ApplicationNotificatio
 
 The callback completion means the notification has been validated, routed, and accepted by the applicable bounded connection buffers. It is not a client acknowledgement. An individual WebSocket delivery is successful only after that connection's send operation completes. See [delivery semantics](docs/delivery-semantics.md).
 
-Applications can also inject `WebSocketNotificationHub` and call `PublishAsync` directly.
+Applications can also inject `WebSocketNotificationHub` and call `PublishAsync` directly. That method intentionally routes only within the current process. Applications requiring cluster-wide delivery must publish through the shared fan-out source.
 
 ## Client protocol
 
@@ -196,6 +196,8 @@ See [protocol reference](docs/protocol.md) for confirmations, errors, heartbeat 
     "MaxIncomingMessageSize": 65536,
     "MaxOutgoingMessageSize": 262144,
     "OutgoingBufferCapacity": 128,
+    "MaxSubscriptionsPerConnection": 128,
+    "MaxSubscriptionKeyLength": 256,
     "SlowClientPolicy": "Disconnect"
   }
 }
@@ -265,22 +267,33 @@ Invoke-RestMethod -Method Post -Uri http://localhost:5001/api/notifications/user
 For a fully automated real-broker check:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-live-e2e.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-multi-host-e2e.ps1
 ```
+
+The multi-host runner proves the shared-group failure mode, independent-group fan-out, continued delivery after one host stops, and no replay after restart. It uses a unique topic and cleans up its processes, topic, and Kafka container by default.
 
 Additional details are in the [host sample](samples/WebSocketNotifications.Host/README.md), [producer sample](samples/NotificationProducer/README.md), and [Next.js client](samples/clients/websocket-notifications-nextjs/README.md).
 
 ## Tests and development
 
 ```powershell
-dotnet test WebSocketNotifications.slnx --configuration Release
+dotnet restore WebSocketNotifications.slnx --locked-mode
+dotnet build WebSocketNotifications.slnx --configuration Release --no-restore
+dotnet test WebSocketNotifications.slnx --configuration Release --no-build --no-restore
+dotnet pack src/WebSocketNotifications/WebSocketNotifications.csproj --configuration Release --no-build --no-restore --output artifacts/packages/current
+dotnet run --project benchmarks/WebSocketNotifications.Performance --configuration Release --no-build -- --servers 4 --duration-seconds 60
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/inspect-package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run-package-smoke-test.ps1
+
 cd samples/clients/websocket-notifications-nextjs
+npm ci
+npm audit --audit-level=high
 npm test
 npm run typecheck
 npm run build
 ```
 
-The repository contains one core library, one behavior-oriented xUnit project, two .NET samples, and one Next.js client. Read [testing](docs/testing.md) and [development](docs/development.md) before contributing.
+The repository contains one core library, one behavior-oriented xUnit project, two .NET samples, and one Next.js client. GitHub Actions reproduces these gates and runs the live multi-host Kafka scenario separately. Read [testing](docs/testing.md) and [development](docs/development.md) before contributing.
 
 ## Reference documentation
 
@@ -291,6 +304,7 @@ The repository contains one core library, one behavior-oriented xUnit project, t
 - [Delivery semantics](docs/delivery-semantics.md)
 - [Ordering](docs/ordering.md)
 - [Testing](docs/testing.md)
+- [Performance and soak validation](docs/performance-soak.md)
 - [Development](docs/development.md)
 - [V1 limitations](docs/limitations.md)
 - [Decision log](docs/decision-log.md)
@@ -299,4 +313,4 @@ The repository contains one core library, one behavior-oriented xUnit project, t
 
 ## Roadmap
 
-Potential post-V1 work includes a distributed recipient-resolution/backplane design, tenant-aware scopes, replay or durable offline storage, optional application acknowledgement helpers, binary protocol negotiation, subscription TTLs, and multi-region routing. These are roadmap items, not current capabilities.
+Potential post-V1 work includes distributed presence and targeted per-server inboxes as an alternative to all-node fan-out, tenant-aware scopes, replay or durable offline storage, optional application acknowledgement helpers, binary protocol negotiation, subscription TTLs, and multi-region routing. These are roadmap items, not current capabilities.

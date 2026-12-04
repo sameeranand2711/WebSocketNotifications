@@ -10,6 +10,7 @@ This Next.js 16 sample demonstrates the V1 browser protocol with a reusable clie
 - Heartbeat ping/pong handling
 - Bounded exponential reconnect delay with jitter
 - A single reconnect loop
+- Obsolete socket events and canceled reconnect callbacks cannot replace the current connection
 - Automatic resubscription after reconnect
 - Application-specific client messages
 - Defensive server-message parsing
@@ -65,4 +66,4 @@ npm run typecheck
 npm run build
 ```
 
-The repository-level `scripts/run-live-e2e.ps1` imports the same reusable client code to validate a real Kafka-to-WebSocket notification.
+The repository-level `scripts/run-live-e2e.ps1` imports the same reusable client code for a one-host Kafka-to-WebSocket check. `scripts/run-multi-host-e2e.ps1` uses that client implementation to verify the shared-group failure mode, independent Kafka fan-out across two hosts, continuity after one host stops, broker stop/restart recovery, and no replay after restart.

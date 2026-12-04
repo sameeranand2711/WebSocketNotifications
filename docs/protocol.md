@@ -4,7 +4,7 @@ V1 is a JSON text protocol. Property names and command values are case-sensitive
 
 ## Connect
 
-Connect with an HTTP WebSocket upgrade to the configured endpoint (default `/ws/notifications`). The endpoint requires ASP.NET Core authorization. Authentication credentials are application-defined, normally an existing secure cookie or another browser-compatible mechanism. The local sample alone uses `?userId=...` as a demonstration authentication scheme.
+Connect to the configured endpoint (default `/ws/notifications`) using an HTTP/1.1 GET upgrade or an HTTP/2 extended CONNECT handshake. Both require ASP.NET Core authorization. Authentication credentials are application-defined, normally an existing secure cookie or another browser-compatible mechanism. The local sample alone uses `?userId=...` as a demonstration authentication scheme.
 
 The application-provided `IWebSocketUserResolver` must return a nonblank user ID. Failure to resolve identity returns HTTP 401 before upgrade. A normal HTTP request without a WebSocket upgrade returns HTTP 400.
 
@@ -16,7 +16,7 @@ Clients cannot modify direct `UserIds`. Direct-user delivery always uses the res
 {"type":"subscribe","requestId":"request-1","subscriptions":["group:operators","feed:football"]}
 ```
 
-`subscriptions` must be a non-empty array of nonblank strings. Duplicate keys in one command are processed once. `requestId` is optional but recommended for correlating responses. The application authorizer receives each opaque key, and all keys are authorized before any are added.
+`subscriptions` must be a non-empty array of nonblank strings no longer than `MaxSubscriptionKeyLength`. Duplicate keys in one command are processed once and existing duplicates do not consume quota. `requestId` is optional but recommended for correlating responses. The application authorizer receives each opaque key, and all keys are authorized before the complete batch is added atomically.
 
 The library does not interpret prefixes. Values such as `group:operators`, `role:admin`, `tenant:abc:group:premium`, and `partner:p1:event:deposit.completed` are conventions owned entirely by the consuming application.
 
@@ -39,13 +39,25 @@ Denied:
 
 Invalid subscription fields use code `invalid_subscription`.
 
+An overlong key is rejected before authorization or mutation:
+
+```json
+{"type":"error","requestId":"request-1","code":"subscription_key_too_long","message":"A subscription exceeds MaxSubscriptionKeyLength (256)."}
+```
+
+If the unique new keys would exceed `MaxSubscriptionsPerConnection`, authorization completes but the entire command is rejected without partial mutation:
+
+```json
+{"type":"error","requestId":"request-1","code":"subscription_limit_exceeded","message":"The connection subscription limit would be exceeded."}
+```
+
 ## Unsubscribe
 
 ```json
 {"type":"unsubscribe","requestId":"request-2","subscriptions":["feed:match-42"]}
 ```
 
-The operation is idempotent for the current connection and returns:
+The operation is idempotent for the current connection. Overlong keys receive `subscription_key_too_long`; valid removals release quota and return:
 
 ```json
 {"type":"unsubscribed","requestId":"request-2"}
@@ -80,6 +92,8 @@ The client must respond with the same nonce before `HeartbeatTimeout`:
 ```
 
 A missing matching pong disconnects the connection. A pong without a string nonce receives `invalid_message`. A nonmatching nonce does not acknowledge the active probe.
+
+The probe is registered before its ping is made available to the sender, so an immediate matching pong acknowledges it. A ping rejected by the outgoing buffer leaves no pending probe. The timeout includes time spent waiting in the outgoing queue; it is not a measurement of network round-trip time alone.
 
 ## Application-specific inbound messages
 

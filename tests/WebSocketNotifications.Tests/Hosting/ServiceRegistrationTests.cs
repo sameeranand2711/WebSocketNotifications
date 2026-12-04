@@ -2,8 +2,8 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.TestHost;
+using WebSocketNotifications.Diagnostics;
 using Xunit;
 
 namespace WebSocketNotifications.Tests.Hosting;
@@ -28,6 +28,7 @@ public sealed class ServiceRegistrationTests
         Assert.False(options.HeartbeatEnabled);
         Assert.Equal(7, options.OutgoingBufferCapacity);
         Assert.NotNull(provider.GetService<ConnectionRegistry>());
+        Assert.NotNull(provider.GetService<WebSocketNotificationMetrics>());
     }
 
     [Fact]
@@ -67,6 +68,27 @@ public sealed class ServiceRegistrationTests
     }
 
     [Fact]
+    public void AddWebSocketNotifications_AppliesConfiguredSubscriptionLimitsToRegistry()
+    {
+        var services = new ServiceCollection();
+        services.AddWebSocketNotifications(options =>
+        {
+            options.MaxSubscriptionsPerConnection = 2;
+            options.MaxSubscriptionKeyLength = 5;
+        });
+        using var provider = services.BuildServiceProvider();
+        var registry = provider.GetRequiredService<ConnectionRegistry>();
+        registry.Add("connection-1", "user-1");
+        registry.AddSubscription("connection-1", "first");
+        registry.AddSubscription("connection-1", "other");
+
+        Assert.Throws<InvalidOperationException>(
+            () => registry.AddSubscription("connection-1", "third"));
+        Assert.Throws<ArgumentException>(
+            () => registry.AddSubscription("connection-1", "123456"));
+    }
+
+    [Fact]
     public async Task AddWebSocketNotifications_WithoutApplicationAuthorizer_UsesSecureDefault()
     {
         var services = new ServiceCollection();
@@ -87,17 +109,18 @@ public sealed class ServiceRegistrationTests
     [Fact]
     public async Task AddWebSocketNotifications_WhenInvalidSubsystemIsUnused_DoesNotCrashHost()
     {
-        var builder = new WebHostBuilder()
-            .ConfigureServices(services =>
-                services.AddWebSocketNotifications(options => options.OutgoingBufferCapacity = 0))
-            .Configure(app => app.Run(context =>
-            {
-                context.Response.StatusCode = 204;
-                return Task.CompletedTask;
-            }));
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddWebSocketNotifications(options => options.OutgoingBufferCapacity = 0);
+        await using var app = builder.Build();
+        app.Run(context =>
+        {
+            context.Response.StatusCode = 204;
+            return Task.CompletedTask;
+        });
+        await app.StartAsync();
 
-        using var server = new TestServer(builder);
-        var response = await server.CreateClient().GetAsync("/");
+        var response = await app.GetTestClient().GetAsync("/");
 
         Assert.Equal(System.Net.HttpStatusCode.NoContent, response.StatusCode);
     }

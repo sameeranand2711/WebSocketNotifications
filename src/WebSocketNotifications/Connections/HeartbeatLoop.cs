@@ -30,22 +30,25 @@ internal sealed class HeartbeatLoop(
                 var ping = JsonSerializer.SerializeToUtf8Bytes(
                     new HeartbeatPing("ping", nonce),
                     SerializerOptions);
+                // Register before publishing the ping: a fast sender/receiver can complete
+                // the round trip before TryEnqueue returns. Never overwrite that pong.
+                state.BeginProbe(nonce, timeProvider.GetUtcNow());
                 var result = outgoing.TryEnqueue(ping);
                 if (result == BufferWriteResult.Disconnect)
                 {
+                    state.Acknowledge(nonce);
                     registry.Disconnect(connectionId);
                     return;
                 }
 
                 if (result == BufferWriteResult.Dropped)
                 {
+                    // A ping that never entered the queue cannot establish peer health.
+                    state.Acknowledge(nonce);
                     await Task.Delay(interval, timeProvider, cancellationToken).ConfigureAwait(false);
                     continue;
                 }
 
-                // Start the timeout only after the ping was accepted by the outgoing queue.
-                // A dropped ping cannot establish whether the peer is responsive.
-                state.BeginProbe(nonce, timeProvider.GetUtcNow());
                 await Task.Delay(timeout, timeProvider, cancellationToken).ConfigureAwait(false);
 
                 if (state.HasTimedOut(timeProvider.GetUtcNow(), timeout))

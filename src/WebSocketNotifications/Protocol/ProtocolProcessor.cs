@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using WebSocketNotifications.Abstractions;
 using WebSocketNotifications.Connections;
+using WebSocketNotifications.Diagnostics;
 
 namespace WebSocketNotifications.Protocol;
 
@@ -12,12 +13,22 @@ internal sealed class ProtocolProcessor(
     ConnectionRegistry registry,
     ISubscriptionAuthorizer authorizer,
     IWebSocketInboundMessageHandler? inboundHandler,
-    HeartbeatState? heartbeatState = null)
+    HeartbeatState? heartbeatState,
+    WebSocketNotificationMetrics metrics)
 {
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
+
+    internal ProtocolProcessor(
+        ConnectionRegistry registry,
+        ISubscriptionAuthorizer authorizer,
+        IWebSocketInboundMessageHandler? inboundHandler,
+        HeartbeatState? heartbeatState = null)
+        : this(registry, authorizer, inboundHandler, heartbeatState, WebSocketNotificationMetrics.Disabled)
+    {
+    }
 
     public async ValueTask ProcessAsync(
         string connectionId,
@@ -112,12 +123,18 @@ internal sealed class ProtocolProcessor(
     {
         if (!TryGetSubscriptions(root, out var subscriptions))
         {
+            metrics.SubscriptionCommandInvalid();
             EnqueueError(
                 connectionId,
                 outgoing,
                 requestId,
                 "invalid_subscription",
                 "Subscriptions must be a non-empty array of nonblank strings.");
+            return;
+        }
+
+        if (RejectOverlongSubscription(connectionId, subscriptions, requestId, outgoing))
+        {
             return;
         }
 
@@ -128,6 +145,7 @@ internal sealed class ProtocolProcessor(
             var context = new SubscriptionAuthorizationContext(connectionId, userId, subscription);
             if (!await authorizer.AuthorizeAsync(context, cancellationToken).ConfigureAwait(false))
             {
+                metrics.SubscriptionCommandDenied();
                 EnqueueError(
                     connectionId,
                     outgoing,
@@ -138,11 +156,32 @@ internal sealed class ProtocolProcessor(
             }
         }
 
-        foreach (var subscription in subscriptions)
+        var result = registry.AddSubscriptions(connectionId, subscriptions);
+        if (result == SubscriptionAddResult.LimitExceeded)
         {
-            registry.AddSubscription(connectionId, subscription);
+            metrics.SubscriptionCommandOverLimit();
+            EnqueueError(
+                connectionId,
+                outgoing,
+                requestId,
+                "subscription_limit_exceeded",
+                "The connection subscription limit would be exceeded.");
+            return;
         }
 
+        if (result == SubscriptionAddResult.KeyTooLong)
+        {
+            metrics.SubscriptionCommandOverLimit();
+            EnqueueError(
+                connectionId,
+                outgoing,
+                requestId,
+                "subscription_key_too_long",
+                $"A subscription exceeds MaxSubscriptionKeyLength ({registry.MaxSubscriptionKeyLength}).");
+            return;
+        }
+
+        metrics.SubscriptionCommandAccepted();
         Enqueue(connectionId, outgoing, new ProtocolResponse("subscribed", requestId));
     }
 
@@ -154,6 +193,7 @@ internal sealed class ProtocolProcessor(
     {
         if (!TryGetSubscriptions(root, out var subscriptions))
         {
+            metrics.SubscriptionCommandInvalid();
             EnqueueError(
                 connectionId,
                 outgoing,
@@ -163,12 +203,39 @@ internal sealed class ProtocolProcessor(
             return;
         }
 
+        if (RejectOverlongSubscription(connectionId, subscriptions, requestId, outgoing))
+        {
+            return;
+        }
+
         foreach (var subscription in subscriptions)
         {
             registry.RemoveSubscription(connectionId, subscription);
         }
 
+        metrics.SubscriptionCommandAccepted();
         Enqueue(connectionId, outgoing, new ProtocolResponse("unsubscribed", requestId));
+    }
+
+    private bool RejectOverlongSubscription(
+        string connectionId,
+        IReadOnlyList<string> subscriptions,
+        string? requestId,
+        ConnectionBuffer outgoing)
+    {
+        if (!subscriptions.Any(subscription => subscription.Length > registry.MaxSubscriptionKeyLength))
+        {
+            return false;
+        }
+
+        metrics.SubscriptionCommandOverLimit();
+        EnqueueError(
+            connectionId,
+            outgoing,
+            requestId,
+            "subscription_key_too_long",
+            $"A subscription exceeds MaxSubscriptionKeyLength ({registry.MaxSubscriptionKeyLength}).");
+        return true;
     }
 
     private void EnqueueError(

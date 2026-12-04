@@ -8,6 +8,9 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -18,12 +21,49 @@ namespace WebSocketNotifications.Tests.Hosting;
 
 public sealed class WebSocketEndpointTests
 {
+    [Theory]
+    [InlineData(HttpProtocols.Http1, true)]
+    [InlineData(HttpProtocols.Http2, true)]
+    [InlineData(HttpProtocols.Http1, false)]
+    [InlineData(HttpProtocols.Http2, false)]
+    public async Task Endpoint_RealTransport_RequiresAuthenticationAndDeliversNotifications(
+        HttpProtocols protocol,
+        bool authenticated)
+    {
+        await using var server = await CreateServerAsync(protocol: protocol);
+        var address = server.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+        var uri = new UriBuilder(address) { Scheme = "ws", Path = "/ws/notifications" }.Uri;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var invoker = new HttpMessageInvoker(new SocketsHttpHandler { UseProxy = false });
+        using var socket = new ClientWebSocket();
+        socket.Options.HttpVersion = protocol == HttpProtocols.Http2 ? HttpVersion.Version20 : HttpVersion.Version11;
+        socket.Options.HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        if (!authenticated)
+        {
+            var error = await Assert.ThrowsAsync<WebSocketException>(
+                () => socket.ConnectAsync(uri, invoker, cancellation.Token));
+            Assert.Contains("401", error.Message, StringComparison.Ordinal);
+            Assert.Equal(0, server.Services.GetRequiredService<ConnectionRegistry>().Count);
+            return;
+        }
+
+        socket.Options.SetRequestHeader("X-Test-User", "user-1");
+        await socket.ConnectAsync(uri, invoker, cancellation.Token);
+        await WaitUntilAsync(() => server.Services.GetRequiredService<ConnectionRegistry>().Count == 1);
+        await server.Services.GetRequiredService<WebSocketNotificationHub>()
+            .PublishAsync(CreateNotification("transport-message", userIds: ["user-1"]), cancellation.Token);
+        Assert.Equal("transport-message", await ReceiveMessageIdAsync(socket));
+        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", cancellation.Token);
+        await WaitUntilAsync(() => server.Services.GetRequiredService<ConnectionRegistry>().Count == 0);
+    }
+
     [Fact]
     public async Task Endpoint_WhenRequestIsAnonymous_ReturnsUnauthorized()
     {
-        using var server = CreateServer();
+        await using var server = await CreateServerAsync();
 
-        var response = await server.CreateClient().GetAsync("/ws/notifications");
+        var response = await server.GetTestClient().GetAsync("/ws/notifications");
 
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
@@ -31,11 +71,11 @@ public sealed class WebSocketEndpointTests
     [Fact]
     public async Task Endpoint_WhenAuthenticatedRequestIsNotWebSocket_ReturnsBadRequest()
     {
-        using var server = CreateServer();
+        await using var server = await CreateServerAsync();
         var request = new HttpRequestMessage(HttpMethod.Get, "/ws/notifications");
         request.Headers.Add("X-Test-User", "user-1");
 
-        var response = await server.CreateClient().SendAsync(request);
+        var response = await server.GetTestClient().SendAsync(request);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
     }
@@ -43,8 +83,8 @@ public sealed class WebSocketEndpointTests
     [Fact]
     public async Task Endpoint_UsesConfiguredPath()
     {
-        using var server = CreateServer(endpointPath: "/custom-notifications");
-        var client = server.CreateClient();
+        await using var server = await CreateServerAsync(endpointPath: "/custom-notifications");
+        var client = server.GetTestClient();
         var oldRequest = new HttpRequestMessage(HttpMethod.Get, "/ws/notifications");
         oldRequest.Headers.Add("X-Test-User", "user-1");
         var customRequest = new HttpRequestMessage(HttpMethod.Get, "/custom-notifications");
@@ -60,8 +100,8 @@ public sealed class WebSocketEndpointTests
     [Fact]
     public async Task Endpoint_WhenIdentityCannotBeResolved_RejectsWebSocketUpgrade()
     {
-        using var server = CreateServer(resolveIdentity: false);
-        var client = server.CreateWebSocketClient();
+        await using var server = await CreateServerAsync(resolveIdentity: false);
+        var client = server.GetTestServer().CreateWebSocketClient();
         client.ConfigureRequest = request => request.Headers["X-Test-User"] = "user-1";
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(
@@ -72,8 +112,8 @@ public sealed class WebSocketEndpointTests
     [Fact]
     public async Task Endpoint_WhenClientConnectsAndCloses_RegistersThenCleansUpConnection()
     {
-        using var server = CreateServer();
-        var client = server.CreateWebSocketClient();
+        await using var server = await CreateServerAsync();
+        var client = server.GetTestServer().CreateWebSocketClient();
         client.ConfigureRequest = request => request.Headers["X-Test-User"] = "user-1";
         using var socket = await client.ConnectAsync(
             new Uri("ws://localhost/ws/notifications"),
@@ -90,7 +130,7 @@ public sealed class WebSocketEndpointTests
     [Fact]
     public async Task Endpoint_DirectNotificationsReachAllUserConnectionsInPublishOrder()
     {
-        using var server = CreateServer();
+        await using var server = await CreateServerAsync();
         using var first = await ConnectAsync(server, "user-1");
         using var second = await ConnectAsync(server, "user-1");
         var registry = server.Services.GetRequiredService<ConnectionRegistry>();
@@ -109,7 +149,7 @@ public sealed class WebSocketEndpointTests
     [Fact]
     public async Task Endpoint_AuthorizedOpaqueSubscriptionConfirmsAndReceivesNotification()
     {
-        using var server = CreateServer();
+        await using var server = await CreateServerAsync();
         using var socket = await ConnectAsync(server, "user-1");
         await socket.SendAsync(
             """{"type":"subscribe","requestId":"r1","subscriptions":["tenant:abc:group:operators"]}"""u8.ToArray(),
@@ -128,41 +168,184 @@ public sealed class WebSocketEndpointTests
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", CancellationToken.None);
     }
 
-    private static TestServer CreateServer(
-        string endpointPath = "/ws/notifications",
-        bool resolveIdentity = true)
+    [Fact]
+    public async Task MultiServer_SameUserConnectedToBothHosts_EachConnectionReceivesOneCopy()
     {
-        var builder = new WebHostBuilder()
-            .ConfigureServices(services =>
-            {
-                services.AddRouting();
-                services.AddAuthentication("Test")
-                    .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>("Test", _ => { });
-                services.AddAuthorization();
-                services.AddSingleton<IWebSocketUserResolver>(
-                    new ClaimUserResolver(resolveIdentity));
-                services.AddSingleton<ISubscriptionAuthorizer, AllowAllAuthorizer>();
-                services.AddWebSocketNotifications(options =>
-                {
-                    options.EndpointPath = endpointPath;
-                    options.HeartbeatEnabled = false;
-                });
-            })
-            .Configure(app =>
-            {
-                app.UseRouting();
-                app.UseAuthentication();
-                app.UseAuthorization();
-                app.UseWebSockets();
-                app.UseEndpoints(endpoints => endpoints.MapWebSocketNotifications());
-            });
+        await using var firstServer = await CreateServerAsync();
+        await using var secondServer = await CreateServerAsync();
+        using var firstSocket = await ConnectAsync(firstServer, "user-1");
+        using var secondSocket = await ConnectAsync(secondServer, "user-1");
 
-        return new TestServer(builder);
+        await PublishToAllAsync(
+            CreateNotification("message-1", userIds: ["user-1"]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("message-1", await ReceiveMessageIdAsync(firstSocket));
+        Assert.Equal("message-1", await ReceiveMessageIdAsync(secondSocket));
+        await AssertNoMessageAsync(firstSocket);
+        await AssertNoMessageAsync(secondSocket);
+        await CloseAsync(firstSocket, secondSocket);
     }
 
-    private static async Task<WebSocket> ConnectAsync(TestServer server, string userId)
+    [Fact]
+    public async Task MultiServer_UsersSplitAcrossHosts_OnlyIntendedUserReceives()
     {
-        var client = server.CreateWebSocketClient();
+        await using var firstServer = await CreateServerAsync();
+        await using var secondServer = await CreateServerAsync();
+        using var firstSocket = await ConnectAsync(firstServer, "user-1");
+        using var secondSocket = await ConnectAsync(secondServer, "user-2");
+
+        await PublishToAllAsync(
+            CreateNotification("for-user-1", userIds: ["user-1"]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("for-user-1", await ReceiveMessageIdAsync(firstSocket));
+        await AssertNoMessageAsync(secondSocket);
+
+        await PublishToAllAsync(
+            CreateNotification("for-user-2", userIds: ["user-2"]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("for-user-2", await ReceiveMessageIdAsync(secondSocket));
+        await AssertNoMessageAsync(firstSocket);
+        await CloseAsync(firstSocket, secondSocket);
+    }
+
+    [Fact]
+    public async Task MultiServer_SameSubscriptionOnBothHosts_EachConnectionReceives()
+    {
+        await using var firstServer = await CreateServerAsync();
+        await using var secondServer = await CreateServerAsync();
+        using var firstSocket = await ConnectAsync(firstServer, "user-1");
+        using var secondSocket = await ConnectAsync(secondServer, "user-2");
+        const string subscription = "tenant:abc:channel:alerts";
+        await SubscribeAsync(firstSocket, subscription, "first");
+        await SubscribeAsync(secondSocket, subscription, "second");
+
+        await PublishToAllAsync(
+            CreateNotification("subscription-message", subscriptions: [subscription]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("subscription-message", await ReceiveMessageIdAsync(firstSocket));
+        Assert.Equal("subscription-message", await ReceiveMessageIdAsync(secondSocket));
+        await CloseAsync(firstSocket, secondSocket);
+    }
+
+    [Fact]
+    public async Task MultiServer_UserAndSubscriptionMatch_OnePhysicalConnectionGetsOneCopy()
+    {
+        await using var firstServer = await CreateServerAsync();
+        await using var secondServer = await CreateServerAsync();
+        using var firstSocket = await ConnectAsync(firstServer, "user-1");
+        using var secondSocket = await ConnectAsync(secondServer, "user-1");
+        const string subscription = "tenant:abc:role:operator";
+        await SubscribeAsync(firstSocket, subscription, "first");
+        await SubscribeAsync(secondSocket, subscription, "second");
+
+        await PublishToAllAsync(
+            CreateNotification(
+                "combined-message",
+                userIds: ["user-1"],
+                subscriptions: [subscription]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("combined-message", await ReceiveMessageIdAsync(firstSocket));
+        Assert.Equal("combined-message", await ReceiveMessageIdAsync(secondSocket));
+        await AssertNoMessageAsync(firstSocket);
+        await AssertNoMessageAsync(secondSocket);
+        await CloseAsync(firstSocket, secondSocket);
+    }
+
+    [Fact]
+    public async Task MultiServer_HostWithNoLocalMatch_DoesNotSend()
+    {
+        await using var firstServer = await CreateServerAsync();
+        await using var secondServer = await CreateServerAsync();
+        using var firstSocket = await ConnectAsync(firstServer, "target-user");
+        using var secondSocket = await ConnectAsync(secondServer, "other-user");
+
+        await PublishToAllAsync(
+            CreateNotification("targeted-message", userIds: ["target-user"]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("targeted-message", await ReceiveMessageIdAsync(firstSocket));
+        await AssertNoMessageAsync(secondSocket);
+        await CloseAsync(firstSocket, secondSocket);
+    }
+
+    [Fact]
+    public async Task MultiServer_ConnectionLeavesOneHost_OtherHostContinuesDelivery()
+    {
+        await using var firstServer = await CreateServerAsync();
+        await using var secondServer = await CreateServerAsync();
+        using var firstSocket = await ConnectAsync(firstServer, "user-1");
+        using var secondSocket = await ConnectAsync(secondServer, "user-1");
+        await firstSocket.CloseAsync(
+            WebSocketCloseStatus.NormalClosure,
+            "disconnect",
+            CancellationToken.None);
+        await WaitUntilAsync(
+            () => firstServer.Services.GetRequiredService<ConnectionRegistry>().Count == 0);
+
+        await PublishToAllAsync(
+            CreateNotification("after-disconnect", userIds: ["user-1"]),
+            firstServer,
+            secondServer);
+
+        Assert.Equal("after-disconnect", await ReceiveMessageIdAsync(secondSocket));
+        await secondSocket.CloseAsync(
+            WebSocketCloseStatus.NormalClosure,
+            "done",
+            CancellationToken.None);
+    }
+
+    private static async Task<WebApplication> CreateServerAsync(
+        string endpointPath = "/ws/notifications",
+        bool resolveIdentity = true,
+        HttpProtocols? protocol = null)
+    {
+        var builder = WebApplication.CreateBuilder();
+        if (protocol is { } transport)
+        {
+            builder.WebHost.ConfigureKestrel(options =>
+                options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.Protocols = transport));
+        }
+        else
+        {
+            builder.WebHost.UseTestServer();
+        }
+        builder.Services.AddRouting();
+        builder.Services.AddAuthentication("Test")
+            .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>("Test", _ => { });
+        builder.Services.AddAuthorization();
+        builder.Services.AddSingleton<IWebSocketUserResolver>(
+            new ClaimUserResolver(resolveIdentity));
+        builder.Services.AddSingleton<ISubscriptionAuthorizer, AllowAllAuthorizer>();
+        builder.Services.AddWebSocketNotifications(options =>
+        {
+            options.EndpointPath = endpointPath;
+            options.HeartbeatEnabled = false;
+        });
+
+        var app = builder.Build();
+        app.UseRouting();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.UseWebSockets();
+        app.MapWebSocketNotifications();
+        await app.StartAsync();
+        return app;
+    }
+
+    private static async Task<WebSocket> ConnectAsync(WebApplication server, string userId)
+    {
+        var client = server.GetTestServer().CreateWebSocketClient();
         client.ConfigureRequest = request => request.Headers["X-Test-User"] = userId;
         return await client.ConnectAsync(
             new Uri("ws://localhost/ws/notifications"),
@@ -191,6 +374,59 @@ public sealed class WebSocketEndpointTests
 
         return messageIds;
     }
+
+    private static async Task<string> ReceiveMessageIdAsync(WebSocket socket)
+    {
+        using var document = JsonDocument.Parse(await ReceiveTextAsync(socket));
+        return document.RootElement.GetProperty("messageId").GetString()!;
+    }
+
+    private static async Task AssertNoMessageAsync(WebSocket socket)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+        var buffer = new byte[1];
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => socket.ReceiveAsync(buffer, timeout.Token));
+    }
+
+    private static async Task SubscribeAsync(
+        WebSocket socket,
+        string subscription,
+        string requestId)
+    {
+        var request = JsonSerializer.SerializeToUtf8Bytes(
+            new
+            {
+                type = "subscribe",
+                requestId,
+                subscriptions = new[] { subscription },
+            });
+        await socket.SendAsync(
+            request,
+            WebSocketMessageType.Text,
+            endOfMessage: true,
+            CancellationToken.None);
+        using var confirmation = JsonDocument.Parse(await ReceiveTextAsync(socket));
+        Assert.Equal("subscribed", confirmation.RootElement.GetProperty("type").GetString());
+    }
+
+    private static Task PublishToAllAsync(
+        NotificationEnvelope notification,
+        params WebApplication[] servers) =>
+        Task.WhenAll(
+            servers.Select(server =>
+                server.Services
+                    .GetRequiredService<WebSocketNotificationHub>()
+                    .PublishAsync(notification)
+                    .AsTask()));
+
+    private static Task CloseAsync(params WebSocket[] sockets) =>
+        Task.WhenAll(
+            sockets.Select(socket =>
+                socket.CloseAsync(
+                    WebSocketCloseStatus.NormalClosure,
+                    "done",
+                    CancellationToken.None)));
 
     private static async Task<byte[]> ReceiveTextAsync(WebSocket socket)
     {
